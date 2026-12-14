@@ -37,3 +37,13 @@ linux/tools/touchid-tool
 linux/tools/verify_opcodes
 linux/tools/test_live_protocol
 linux/pam/pam_apple_touchid.so
+
+# Extracted KDK, decompiled kernel, initramfs & Python cache
+kdk_extracted/
+kernel_decompiled/
+/usr/
+/bin
+/lib
+/sbin
+/var/
+__pycache__/

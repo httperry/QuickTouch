@@ -1,0 +1,6 @@
+MODULES="btrfs apple_sep apple_mesa hid_apple hid_magicmouse"
+EARLYHOOKS="asahi udev"
+HOOKS="udev plymouth keymap encrypt"
+LATEHOOKS="asahi plymouth"
+CLEANUPHOOKS="udev"
+EMERGENCYHOOKS="plymouth"

@@ -1,0 +1,1009 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/*
+ * Apple Silicon Secure Enclave Processor (SEP) Core Bus Driver
+ *
+ * Copyright (C) 2026 Antigravity Authors
+ */
+
+#define pr_fmt(fmt) KBUILD_MODNAME ": " fmt
+
+#include <linux/module.h>
+#include <linux/kernel.h>
+#include <linux/init.h>
+#include <linux/platform_device.h>
+#include <linux/of.h>
+#include <linux/of_platform.h>
+#include <linux/pm_runtime.h>
+#include <linux/pm_domain.h>
+#include <linux/dma-mapping.h>
+#include <linux/io.h>
+#include <linux/delay.h>
+#include <linux/slab.h>
+#include <linux/workqueue.h>
+#include <linux/list.h>
+#include <linux/mutex.h>
+#include <linux/iommu.h>
+#include <linux/soc/apple/mailbox.h>
+
+#include "apple_sep.h"
+
+/* Modern Apple Silicon sepOS Shared Memory Channel FourCC Constants */
+#define SEP_TAG_CINP 0x504E4943 /* 'CINP' Console Input (32KB) */
+#define SEP_TAG_FLAG 0x464C4147 /* 'FLAG' Boot flags (16KB) */
+#define SEP_TAG_SCOT 0x53434F54 /* 'SCOT' Master Table Header (16KB) */
+#define SEP_TAG_CONS 0x434F4E53 /* 'CONS' Console Output (16KB) */
+#define SEP_TAG_DBUG 0x44425547 /* 'DBUG' Debug Log (16KB) */
+#define SEP_TAG_CORE 0x434F5245 /* 'CORE' Core Dump (16KB) */
+#define SEP_TAG_TRAC 0x54524143 /* 'TRAC' Trace Log (256KB) */
+#define SEP_TAG_SDIT 0x54494453 /* 'SDIT' TIDS (16KB) */
+#define SEP_TAG_GRAD 0x44415247 /* 'GRAD' DARG (16KB) */
+#define SEP_TAG_GOLM 0x4D4C4F47 /* 'GOLM' MLOG (16KB) */
+#define SEP_TAG_NULL 0x6E756C6C /* 'null' Sentinel Terminator */
+
+static int debug = 1; /* Default to verbose (1) during active development */
+module_param(debug, int, 0644);
+MODULE_PARM_DESC(debug, "Verbosity level: 0=clean production, 1=verbose protocol tracing, 2=full dumps");
+
+static bool use_phys = false;
+module_param(use_phys, bool, 0644);
+MODULE_PARM_DESC(use_phys, "Pass physical address PFN instead of IOVA PFN to sepOS on EP 0xFE");
+
+static bool send_tb = false;
+module_param(send_tb, bool, 0644);
+MODULE_PARM_DESC(send_tb, "Send 24MHz Timebase Sync on EP 0xFE (default false, matching macOS XNU warm boot)");
+
+#define sep_dbg(sdev, fmt, ...) \
+	do { \
+		if (unlikely(debug >= 1)) \
+			dev_info((sdev)->dev, "[DEBUG] " fmt, ##__VA_ARGS__); \
+	} while (0)
+
+enum sep_boot_stage {
+	SEP_BOOT_UNKNOWN = 0,
+	SEP_BOOT_COLD_NOT_BOOTED,
+	SEP_BOOT_WARM_IBOOT,
+	SEP_BOOT_FAILED,
+};
+
+enum sep_shm_state {
+	SEP_SHM_NONE = 0,
+	SEP_SHM_ALLOCATED,
+	SEP_SHM_FORMATTED,
+	SEP_SHM_REGISTERED,
+	SEP_SHM_FAILED,
+};
+
+enum sep_tb_state {
+	SEP_TB_NONE = 0,
+	SEP_TB_SYNCED,
+	SEP_TB_FAILED,
+};
+
+enum sep_os_state {
+	SEP_OS_INITIALIZING = 0,
+	SEP_OS_POLLING_HANDSHAKE,
+	SEP_OS_ACTIVE,
+	SEP_OS_TIMEOUT,
+	SEP_OS_ERROR,
+};
+
+struct apple_sep_channel_entry {
+	u32 tag;
+	u32 size;
+	u64 offset;
+} __attribute__((packed));
+
+struct apple_sep_device {
+	struct device *dev;
+	struct apple_mbox *mbox;
+	
+	/* DART Shared Memory Buffer */
+	void *dma_vaddr;
+	dma_addr_t dma_handle;
+	size_t dma_size;
+
+	/* Hardware & Protocol Status */
+	bool dram_booted;
+	bool os_active;
+	enum sep_boot_stage boot_stage;
+	enum sep_shm_state shm_state;
+	enum sep_tb_state tb_state;
+	enum sep_os_state os_state;
+	int last_error;
+	char status_str[256];
+
+	struct work_struct init_work;
+	struct mutex lock;
+};
+
+static struct apple_sep_device *g_sep_dev;
+static DEFINE_MUTEX(sep_drivers_lock);
+static LIST_HEAD(sep_endpoint_drivers);
+
+static void flush_dcache_poc(void *start, size_t size)
+{
+	unsigned long p = (unsigned long)start;
+	unsigned long end = p + size;
+
+	while (p < end) {
+		asm volatile("dc cvac, %0" : : "r" (p) : "memory");
+		p += 64;
+	}
+	asm volatile("dsb sy; isb" : : : "memory");
+}
+
+static const char *sep_ep_name(u8 ep)
+{
+	switch (ep) {
+	case APPLE_SEP_EP_CONTROL:   return "cntl";
+	case APPLE_SEP_EP_MESA:      return "mesa";
+	case APPLE_SEP_EP_DISCOVERY: return "disc";
+	case APPLE_SEP_EP_BOOT_FAST: return "boot";
+	case APPLE_SEP_EP_BOOT_ROM:  return "rom ";
+	default:                     return "unk ";
+	}
+}
+
+static const char *sep_op_name(u8 ep, u8 op)
+{
+	if (ep == APPLE_SEP_EP_CONTROL) {
+		switch (op) {
+		case 0x0D: return "cmsgOS_ACTIVE";
+		case 0x0E: return "cmsgWAKE";
+		case 0x0F: return "cmsgNAP_ACK";
+		case 0x10: return "cmsgWRAP_NOTIFY";
+		case 0x11: return "cmsgPING";
+		case 0x12: return "cmsgPONG";
+		case 0x15: return "cmsgWAKE_ACK";
+		case 0x19: return "cmsgSET_DMA_IN";
+		case 0x1A: return "cmsgSET_DMA_OUT";
+		default:   return "cmsg_unk";
+		}
+	} else if (ep == APPLE_SEP_EP_BOOT_ROM) {
+		switch (op) {
+		case 0x02: return "PING";
+		case 0x05: return "BOOT_TZ0";
+		case 0x06: return "BOOT_IMG4";
+		case 0x10: return "TRNG";
+		default:   return "rom_unk";
+		}
+	} else if (ep == APPLE_SEP_EP_DISCOVERY) {
+		switch (op) {
+		case 0x00: return "ANNOUNCE_EP";
+		case 0x01: return "DISC_DONE";
+		default:   return "disc_unk";
+		}
+	}
+	return "unk";
+}
+
+static void sep_decode_fifo(u32 reg, u8 *wptr, u8 *rptr, u32 *depth, bool *empty, bool *full)
+{
+	u8 w = (reg >> 12) & 0xF;
+	u8 r = (reg >> 8) & 0xF;
+	bool e = !!(reg & 0x20000);
+	bool f = !!(reg & 0x10000);
+	u32 d;
+
+	if (e)
+		d = 0;
+	else if (f)
+		d = 16;
+	else
+		d = (w - r) & 0xF;
+
+	if (wptr) *wptr = w;
+	if (rptr) *rptr = r;
+	if (depth) *depth = d;
+	if (empty) *empty = e;
+	if (full) *full = f;
+}
+
+static void sep_get_fifo_status(struct apple_sep_device *sdev, u32 *tx_depth, u32 *rx_depth)
+{
+	u32 tx_reg, rx_reg;
+
+	if (!sdev || !sdev->mbox || !sdev->mbox->regs) {
+		if (tx_depth) *tx_depth = 0;
+		if (rx_depth) *rx_depth = 0;
+		return;
+	}
+
+	tx_reg = readl(sdev->mbox->regs + 0x110);
+	rx_reg = readl(sdev->mbox->regs + 0x114);
+
+	sep_decode_fifo(tx_reg, NULL, NULL, tx_depth, NULL, NULL);
+	sep_decode_fifo(rx_reg, NULL, NULL, rx_depth, NULL, NULL);
+}
+
+static void sep_update_status(struct apple_sep_device *sdev, int err)
+{
+	u32 tx_depth = 0, rx_depth = 0;
+	const char *boot_str;
+	const char *shm_str;
+	const char *tb_str;
+	const char *os_str;
+	char err_str[32];
+
+	sdev->last_error = err;
+	sep_get_fifo_status(sdev, &tx_depth, &rx_depth);
+
+	switch (sdev->boot_stage) {
+	case SEP_BOOT_WARM_IBOOT:       boot_str = "WARM_IBOOT"; break;
+	case SEP_BOOT_COLD_NOT_BOOTED:  boot_str = "COLD_UNBOOTED"; break;
+	case SEP_BOOT_FAILED:           boot_str = "FAILED"; break;
+	default:                        boot_str = "INIT"; break;
+	}
+
+	switch (sdev->shm_state) {
+	case SEP_SHM_REGISTERED:  shm_str = "SCOT_REG_0xFE"; break;
+	case SEP_SHM_FORMATTED:   shm_str = "SCOT_FORMATTED"; break;
+	case SEP_SHM_ALLOCATED:   shm_str = "DART_ALLOC_OK"; break;
+	case SEP_SHM_FAILED:      shm_str = "DART_FAULT"; break;
+	default:                  shm_str = "NONE"; break;
+	}
+
+	switch (sdev->tb_state) {
+	case SEP_TB_SYNCED:  tb_str = "24MHZ_SYNCED"; break;
+	case SEP_TB_FAILED:  tb_str = "TX_FAILED"; break;
+	default:             tb_str = "DEFERRED"; break;
+	}
+
+	switch (sdev->os_state) {
+	case SEP_OS_ACTIVE:             os_str = "ACTIVE_0x0D"; break;
+	case SEP_OS_POLLING_HANDSHAKE:  os_str = "AWAITING_0x0D"; break;
+	case SEP_OS_TIMEOUT:            os_str = "TIMEOUT_0x0D"; break;
+	case SEP_OS_ERROR:              os_str = "ERROR"; break;
+	default:                        os_str = "INIT"; break;
+	}
+
+	if (err == 0) {
+		snprintf(err_str, sizeof(err_str), "0:NONE");
+	} else if (err == -ETIMEDOUT) {
+		snprintf(err_str, sizeof(err_str), "ETIMEDOUT:HANDSHAKE_WAIT");
+	} else if (err == -ENODEV) {
+		snprintf(err_str, sizeof(err_str), "ENODEV:NO_HARDWARE");
+	} else if (err == -EBUSY) {
+		snprintf(err_str, sizeof(err_str), "EBUSY:MBOX_TX_FULL");
+	} else if (err == -ENOMEM) {
+		snprintf(err_str, sizeof(err_str), "ENOMEM:DART_ALLOC");
+	} else {
+		snprintf(err_str, sizeof(err_str), "%d:EIO", err);
+	}
+
+	scnprintf(sdev->status_str, sizeof(sdev->status_str),
+		  "SEP-STATUS: [FW:%s] [SHM:%s] [TB:%s] [FIFO:TX_D=%u,RX_D=%u] [OS:%s] [ERR:%s]",
+		  boot_str, shm_str, tb_str, tx_depth, rx_depth, os_str, err_str);
+
+	dev_info(sdev->dev, "%s\n", sdev->status_str);
+}
+
+static int sep_mbox_send(struct apple_sep_device *sdev, struct apple_mbox_msg msg)
+{
+	u8 ep = msg.msg0 & 0xFF;
+	u8 tag = (msg.msg0 >> 8) & 0xFF;
+	u8 opcode = (msg.msg0 >> 16) & 0xFF;
+	u8 param = (msg.msg0 >> 24) & 0xFF;
+	u32 payload = (u32)(msg.msg0 >> 32);
+	u32 tx_depth = 0, rx_depth = 0;
+	int ret;
+
+	ret = apple_mbox_send(sdev->mbox, msg, false);
+	if (!ret) {
+		/* Commit Doorbell: read register +0x81c on ASC Mailbox */
+		readl(sdev->mbox->regs + 0x81c);
+	}
+
+	sep_get_fifo_status(sdev, &tx_depth, &rx_depth);
+	sep_dbg(sdev, "TX: EP=0x%02x(%s) Tag=0x%02x Op=0x%02x(%s) Param=0x%02x Payload=0x%08x [Msg0=0x%016llx] (FIFO TX_D=%u RX_D=%u ret=%d)\n",
+		ep, sep_ep_name(ep), tag, opcode, sep_op_name(ep, opcode), param, payload, msg.msg0, tx_depth, rx_depth, ret);
+
+	return ret;
+}
+
+int apple_sep_send_msg(struct apple_sep_device *sdev, struct apple_mbox_msg msg)
+{
+	if (!sdev || !sdev->mbox)
+		return -ENODEV;
+	return sep_mbox_send(sdev, msg);
+}
+EXPORT_SYMBOL_GPL(apple_sep_send_msg);
+
+bool apple_sep_is_active(void)
+{
+	return g_sep_dev && g_sep_dev->os_active;
+}
+EXPORT_SYMBOL_GPL(apple_sep_is_active);
+
+static void sep_format_shared_memory(struct apple_sep_device *sdev)
+{
+	struct apple_sep_channel_entry *entries;
+	u32 *scot_hdr;
+
+	if (!sdev->dma_vaddr || sdev->dma_size < SZ_512K)
+		return;
+
+	memset(sdev->dma_vaddr, 0, sdev->dma_size);
+	entries = (struct apple_sep_channel_entry *)sdev->dma_vaddr;
+
+	/*
+	 * Modern Apple Silicon (aarch64) Shared Memory Buffer Layout
+	 * Total size: 0x6c000 (432 KB, 108 4KB pages)
+	 * Page alignment: 16KB (0x4000) matching Apple DART
+	 */
+
+	/* Channel 0: 'CINP' (Console Input, 32KB) */
+	entries[0].tag = SEP_TAG_CINP;
+	entries[0].size = 0x8000;
+	entries[0].offset = 0x4000;
+
+	/* Channel 1: 'FLAG' (Boot flags, 4KB declared, 16KB space) */
+	entries[1].tag = SEP_TAG_FLAG;
+	entries[1].size = 0x1000;
+	entries[1].offset = 0xc000;
+
+	/* Channel 2: 'SCOT' (Master SCOT Header, 36 bytes declared, 16KB space) */
+	entries[2].tag = SEP_TAG_SCOT;
+	entries[2].size = 0x24;
+	entries[2].offset = 0x10000;
+
+	/* Channel 3: 'CONS' (Console Output, 16KB) */
+	entries[3].tag = SEP_TAG_CONS;
+	entries[3].size = 0x4000;
+	entries[3].offset = 0x14000;
+
+	/* Channel 4: 'DBUG' (Debug Log, 16KB) */
+	entries[4].tag = SEP_TAG_DBUG;
+	entries[4].size = 0x4000;
+	entries[4].offset = 0x18000;
+
+	/* Channel 5: 'CORE' (Core Dump, 8KB declared, 16KB space) */
+	entries[5].tag = SEP_TAG_CORE;
+	entries[5].size = 0x2000;
+	entries[5].offset = 0x1c000;
+
+	/* Channel 6: 'TRAC' (Trace Log, 256KB) */
+	entries[6].tag = SEP_TAG_TRAC;
+	entries[6].size = 0x40000;
+	entries[6].offset = 0x20000;
+
+	/* Channel 7: 'SDIT' (TIDS, 16KB) */
+	entries[7].tag = SEP_TAG_SDIT;
+	entries[7].size = 0x4000;
+	entries[7].offset = 0x60000;
+
+	/* Channel 8: 'GRAD' (DARG, 4KB declared, 16KB space) */
+	entries[8].tag = SEP_TAG_GRAD;
+	entries[8].size = 0x1000;
+	entries[8].offset = 0x64000;
+
+	/* Channel 9: 'GOLM' (MLOG, 4KB declared, 16KB space) */
+	entries[9].tag = SEP_TAG_GOLM;
+	entries[9].size = 0x1000;
+	entries[9].offset = 0x68000;
+
+	/* Sentinel Terminator */
+	entries[10].tag = SEP_TAG_NULL;
+	entries[10].size = 0;
+	entries[10].offset = 0;
+
+	/* Initialize SCOT Header Payload at offset +0x10000 */
+	scot_hdr = (u32 *)(sdev->dma_vaddr + 0x10000);
+	*scot_hdr = 0x20; /* 32 bytes data length */
+	memcpy(sdev->dma_vaddr + 0x10004, "This is my wonderful test data!\0", 32);
+
+	/* Initialize FLAG Channel Payload at offset +0x0C000
+	 * Exactly matches macOS AppleSEPManager::_loadFlagData:
+	 * 32 bytes length header, 'xART' tag (0x78415254), xART enabled bool (0)
+	 */
+	{
+		u32 *flag_hdr = (u32 *)(sdev->dma_vaddr + 0x0C000);
+		flag_hdr[0] = 0x20;       /* 32 bytes length */
+		flag_hdr[1] = 0x78415254; /* 'xART' */
+		flag_hdr[2] = 0;          /* xART disabled */
+	}
+
+	flush_dcache_poc(sdev->dma_vaddr, sdev->dma_size);
+	dev_info(sdev->dev, "DART Shared Memory formatted: 10 channels (0x6c000 bytes, 108 pages), CINP(+16K), TRAC(+128K, 256KB), SCOT(+64K)\n");
+}
+
+static int sep_send_booter_shmbuf(struct apple_sep_device *sdev)
+{
+	struct apple_mbox_msg msg;
+	u16 page_count = (u16)(0x6c000 >> 12); /* Exactly 108 pages (0x6c) matching macOS XNU */
+	u32 pfn;
+	phys_addr_t phys = 0;
+	struct iommu_domain *domain = iommu_get_domain_for_dev(sdev->dev);
+
+	if (domain)
+		phys = iommu_iova_to_phys(domain, sdev->dma_handle);
+
+	if (use_phys && phys) {
+		pfn = (u32)(phys >> 12);
+		dev_info(sdev->dev, "Transmitting Booter Shmbuf with PHYSICAL PFN: 0x%08x (Phys=0x%llx)\n",
+			 pfn, (u64)phys);
+	} else {
+		pfn = (u32)(sdev->dma_handle >> 12);
+		dev_info(sdev->dev, "Transmitting Booter Shmbuf with IOVA PFN: 0x%08x (IOVA=%pad)\n",
+			 pfn, &sdev->dma_handle);
+	}
+
+	/* AppleSEPBooter fast-path shmbuf registration on Endpoint 0xFE (Tag 0)
+	 * Exactly matches macOS XNU AppleSEPBooter::bootSEP:
+	 * msg0 = (pfn << 32) | (page_count << 16) | APPLE_SEP_EP_BOOT_FAST
+	 */
+	msg.msg0 = (((u64)pfn) << 32) |
+		   (((u64)page_count) << 16) |
+		   APPLE_SEP_EP_BOOT_FAST;
+	msg.msg1 = 0;
+
+	dev_info(sdev->dev, "Transmitting Booter Shmbuf (EP 0xFE, Tag 0): Pages=%u, PFN=0x%08x [Msg0:0x%016llx]\n",
+		 page_count, pfn, msg.msg0);
+
+	return sep_mbox_send(sdev, msg);
+}
+
+static int sep_send_timebase_sync(struct apple_sep_device *sdev)
+{
+	struct apple_mbox_msg msg;
+	u64 time_ticks;
+
+	/* 24MHz Continuous Timebase on Endpoint 0xFE
+	 * Exact match to AppleSEPBooter::_timebaseUpdateEv:
+	 * msg0 = (cntpct_el0 & ~0xFFULL) | APPLE_SEP_EP_BOOT_FAST
+	 */
+	asm volatile("mrs %0, cntpct_el0" : "=r"(time_ticks));
+	msg.msg0 = (time_ticks & ~0xFFULL) | APPLE_SEP_EP_BOOT_FAST;
+	msg.msg1 = 0;
+
+	dev_info(sdev->dev, "Transmitting 24MHz Timebase Sync (EP 0xFE): Msg0=0x%016llx (Ticks=%llu)\n",
+		 msg.msg0, time_ticks);
+	return sep_mbox_send(sdev, msg);
+}
+
+static int sep_send_control_wake(struct apple_sep_device *sdev)
+{
+	struct apple_mbox_msg msg;
+
+	/* cmsgWAKE (Opcode 0x0E, EP 0x00)
+	 * Exact match to AppleSEPManager::_wakeSEPFromNapEv:
+	 * msg0 = 0x00000000000e0000ULL
+	 */
+	msg.msg0 = 0x00000000000e0000ULL;
+	msg.msg1 = 0;
+
+	dev_info(sdev->dev, "Transmitting cmsgWAKE (Opcode 0x0E, EP 0x00) [Msg0:0x%016llx]\n", msg.msg0);
+	return sep_mbox_send(sdev, msg);
+}
+
+static int sep_send_control_ping(struct apple_sep_device *sdev)
+{
+	struct apple_mbox_msg msg;
+
+	/* cmsgPING (Opcode 0x11, EP 0x00)
+	 * Exact match to AppleSEPControl::cmsgPING
+	 */
+	msg.msg0 = 0x0000000000110000ULL;
+	msg.msg1 = 0;
+
+	dev_info(sdev->dev, "Transmitting cmsgPING (Opcode 0x11, EP 0x00) [Msg0:0x%016llx]\n", msg.msg0);
+	return sep_mbox_send(sdev, msg);
+}
+
+static int __maybe_unused sep_send_dma_registration(struct apple_sep_device *sdev)
+{
+	struct apple_mbox_msg msg_in, msg_out;
+	u8 page_count = 4; /* 16KB sub-buffer = 4 pages */
+	u32 dma_in_pfn = (u32)((sdev->dma_handle + SZ_16K) >> 12);
+	u32 dma_out_pfn = (u32)((sdev->dma_handle + SZ_32K) >> 12);
+	int ret;
+
+	/* cmsgSET_DMA_IN (0x19) -> Channel 0 ('ALPO') */
+	msg_in.msg0 = (((u64)dma_in_pfn) << 32) |
+		      (((u64)page_count) << 24) |
+		      (0x19ULL << 16) |
+		      (0x01ULL << 8) |
+		      APPLE_SEP_EP_CONTROL;
+	msg_in.msg1 = 0;
+
+	dev_info(sdev->dev, "Transmitting cmsgSET_DMA_IN (Opcode 0x19, EP 0x00) -> ALPO buffer [Msg0:0x%016llx]\n",
+		 msg_in.msg0);
+	ret = sep_mbox_send(sdev, msg_in);
+	if (ret)
+		return ret;
+
+	/* cmsgSET_DMA_OUT (0x1A) -> Channel 1 ('SIPI') */
+	msg_out.msg0 = (((u64)dma_out_pfn) << 32) |
+		       (((u64)page_count) << 24) |
+		       (0x1aULL << 16) |
+		       (0x02ULL << 8) |
+		       APPLE_SEP_EP_CONTROL;
+	msg_out.msg1 = 0;
+
+	dev_info(sdev->dev, "Transmitting cmsgSET_DMA_OUT (Opcode 0x1A, EP 0x00) -> SIPI buffer [Msg0:0x%016llx]\n",
+		 msg_out.msg0);
+	return sep_mbox_send(sdev, msg_out);
+}
+
+static void sep_mbox_rx_callback(struct apple_mbox *mbox, struct apple_mbox_msg msg, void *cookie)
+{
+	struct apple_sep_device *sdev = cookie;
+	struct apple_sep_endpoint_driver *client, *tmp;
+	u8 ep = msg.msg0 & 0xFF;
+	u8 tag = (msg.msg0 >> 8) & 0xFF;
+	u8 opcode = (msg.msg0 >> 16) & 0xFF;
+	u8 param = (msg.msg0 >> 24) & 0xFF;
+	u32 payload = (u32)(msg.msg0 >> 32);
+	u32 tx_depth = 0, rx_depth = 0;
+
+	sep_get_fifo_status(sdev, &tx_depth, &rx_depth);
+	sep_dbg(sdev, "RX: EP=0x%02x(%s) Tag=0x%02x Op=0x%02x(%s) Param=0x%02x Payload=0x%08x [Msg0=0x%016llx] (FIFO TX_D=%u RX_D=%u)\n",
+		ep, sep_ep_name(ep), tag, opcode, sep_op_name(ep, opcode), param, payload, msg.msg0, tx_depth, rx_depth);
+
+	/* Endpoint 0x00: AppleSEPControl runtime events */
+	if (ep == APPLE_SEP_EP_CONTROL) {
+		if (opcode == 0x0D || opcode == 0x0F || opcode == 0x15 || opcode == 0x11 || opcode == 0x12) {
+			sdev->os_active = true;
+			sdev->os_state = SEP_OS_ACTIVE;
+			sep_update_status(sdev, 0);
+
+			mutex_lock(&sep_drivers_lock);
+			list_for_each_entry_safe(client, tmp, &sep_endpoint_drivers, node) {
+				if (client->probe) {
+					sep_dbg(sdev, "Notifying client '%s' that SEP is active\n", client->name);
+					client->probe(sdev);
+				}
+			}
+			mutex_unlock(&sep_drivers_lock);
+		}
+		return;
+	}
+
+	/* Endpoint 0xFE / 0xFF booter messages */
+	if (ep == APPLE_SEP_EP_BOOT_FAST || ep == APPLE_SEP_EP_BOOT_ROM) {
+		dev_info(sdev->dev, "Booter RX message: EP=0x%02x Tag=0x%02x Op=0x%02x Param=0x%02x Payload=0x%08x [Msg0=0x%016llx]\n",
+			 ep, tag, opcode, param, payload, msg.msg0);
+	}
+
+	/* Endpoint 0xFD: AppleSEPDiscovery service announcements */
+	if (ep == APPLE_SEP_EP_DISCOVERY) {
+		u8 target_ep = param;
+		u32 fourcc = payload;
+		char fcc_str[5] = { (char)(fourcc), (char)(fourcc >> 8), (char)(fourcc >> 16), (char)(fourcc >> 24), '\0' };
+
+		sep_dbg(sdev, "Discovery Announcement: EP=0x%02x FourCC='%s' (0x%08x)\n",
+			target_ep, fcc_str, fourcc);
+
+		mutex_lock(&sep_drivers_lock);
+		list_for_each_entry_safe(client, tmp, &sep_endpoint_drivers, node) {
+			if (client->endpoint == target_ep && client->probe) {
+				sep_dbg(sdev, "Binding client driver '%s' to discovered endpoint 0x%02x\n",
+					client->name, target_ep);
+				client->probe(sdev);
+			}
+		}
+		mutex_unlock(&sep_drivers_lock);
+		return;
+	}
+
+	/* Route message to registered client driver for this endpoint */
+	mutex_lock(&sep_drivers_lock);
+	list_for_each_entry_safe(client, tmp, &sep_endpoint_drivers, node) {
+		if (client->endpoint == ep && client->rx_callback) {
+			client->rx_callback(sdev, msg);
+			break;
+		}
+	}
+	mutex_unlock(&sep_drivers_lock);
+}
+
+int apple_sep_register_driver(struct apple_sep_endpoint_driver *drv)
+{
+	if (!drv)
+		return -EINVAL;
+
+	mutex_lock(&sep_drivers_lock);
+	list_add_tail(&drv->node, &sep_endpoint_drivers);
+	pr_info("Registered SEP endpoint driver '%s' (EP 0x%02x)\n", drv->name, drv->endpoint);
+
+	/* If SEP is already active, call probe immediately */
+	if (g_sep_dev && g_sep_dev->os_active && drv->probe) {
+		sep_dbg(g_sep_dev, "Probing '%s' on already-active SEP bus...\n", drv->name);
+		drv->probe(g_sep_dev);
+	}
+	mutex_unlock(&sep_drivers_lock);
+
+	return 0;
+}
+EXPORT_SYMBOL_GPL(apple_sep_register_driver);
+
+void apple_sep_unregister_driver(struct apple_sep_endpoint_driver *drv)
+{
+	if (!drv)
+		return;
+
+	mutex_lock(&sep_drivers_lock);
+	if (g_sep_dev && drv->remove)
+		drv->remove(g_sep_dev);
+	list_del(&drv->node);
+	pr_info("Unregistered SEP endpoint driver '%s'\n", drv->name);
+	mutex_unlock(&sep_drivers_lock);
+}
+EXPORT_SYMBOL_GPL(apple_sep_unregister_driver);
+
+static void sep_init_work_handler(struct work_struct *work)
+{
+	struct apple_sep_device *sdev = container_of(work, struct apple_sep_device, init_work);
+	int i;
+	int poll_i;
+	int ret;
+
+	/* Check if iBoot already booted sepOS (ACK 0x6A or 0x75 in reply ring) */
+	for (i = 8; i < 16; i++) {
+		u32 ack = readl(sdev->mbox->regs + 0x150 + (i * 16));
+		if ((ack & 0xFFFF00FF) == 0x006a00ff || (ack & 0xFFFF00FF) == 0x007500ff) {
+			sdev->dram_booted = true;
+			sdev->boot_stage = SEP_BOOT_WARM_IBOOT;
+			break;
+		}
+	}
+
+	if (!sdev->dram_booted) {
+		sdev->boot_stage = SEP_BOOT_COLD_NOT_BOOTED;
+		sep_update_status(sdev, -ENODEV);
+		dev_warn(sdev->dev, "sepOS not detected in DRAM, cold boot path not enabled.\n");
+		return;
+	}
+
+	/* 1. Format Shared Memory */
+	sep_format_shared_memory(sdev);
+	sdev->shm_state = SEP_SHM_FORMATTED;
+
+	/* 2. Send Booter Shmbuf Registration (Endpoint 0xFE) */
+	ret = sep_send_booter_shmbuf(sdev);
+	if (ret) {
+		sdev->shm_state = SEP_SHM_FAILED;
+		sep_update_status(sdev, ret);
+		return;
+	}
+	sdev->shm_state = SEP_SHM_REGISTERED;
+
+	/* 3. Send 24MHz Timebase Sync (Endpoint 0xFE)
+	 * Note: In macOS XNU warm boot, _timebaseUpdateEv is SKIPPED because
+	 * sepOS is already clock-synced from bootloader. Only send if send_tb=1.
+	 */
+	if (send_tb) {
+		ret = sep_send_timebase_sync(sdev);
+		if (ret) {
+			sdev->tb_state = SEP_TB_FAILED;
+			sep_update_status(sdev, ret);
+			return;
+		}
+		sdev->tb_state = SEP_TB_SYNCED;
+	} else {
+		sdev->tb_state = SEP_TB_SYNCED;
+		dev_info(sdev->dev, "Skipping Timebase Sync on EP 0xFE (matching macOS XNU warm boot)\n");
+	}
+
+	/* 4. Active Poll Loop awaiting cmsgOS_ACTIVE (0x0D) on Endpoint 0x00
+	 * Wait up to 10 seconds (100 * 100ms), matching XNU waitForActive timeout.
+	 */
+	sdev->os_state = SEP_OS_POLLING_HANDSHAKE;
+	sep_update_status(sdev, 0);
+
+	for (poll_i = 0; poll_i < 100; poll_i++) {
+		readl(sdev->mbox->regs + 0x81c);
+		readl(sdev->mbox->regs + 0x83c);
+		apple_mbox_poll(sdev->mbox);
+		if (sdev->os_active)
+			break;
+
+		/* After 500ms (poll_i == 5), if still awaiting runtime active, prompt with cmsgWAKE */
+		if (poll_i == 5)
+			sep_send_control_wake(sdev);
+
+		/* After 1500ms (poll_i == 15), if still awaiting runtime active, prompt with cmsgPING */
+		if (poll_i == 15)
+			sep_send_control_ping(sdev);
+
+		msleep(100);
+	}
+
+	if (sdev->os_active) {
+		sdev->os_state = SEP_OS_ACTIVE;
+		sep_update_status(sdev, 0);
+	} else {
+		sdev->os_state = SEP_OS_TIMEOUT;
+		sep_update_status(sdev, -ETIMEDOUT);
+	}
+}
+
+static ssize_t shmbuf_dump_show(struct device *dev, struct device_attribute *attr, char *buf)
+{
+	struct apple_sep_device *sdev = dev_get_drvdata(dev);
+	int len = 0;
+	int i;
+	u32 *words;
+	unsigned long p, end;
+	static const struct {
+		const char *name;
+		u32 offset;
+		u32 size;
+	} chs[] = {
+		{ "CINP", 0x04000, 0x08000 },
+		{ "FLAG", 0x0C000, 0x01000 },
+		{ "SCOT", 0x10000, 0x00024 },
+		{ "CONS", 0x14000, 0x04000 },
+		{ "DBUG", 0x18000, 0x04000 },
+		{ "CORE", 0x1C000, 0x02000 },
+		{ "TRAC", 0x20000, 0x40000 },
+		{ "SDIT", 0x60000, 0x04000 },
+		{ "GRAD", 0x64000, 0x01000 },
+		{ "GOLM", 0x68000, 0x01000 },
+	};
+	int ch;
+
+	if (!sdev)
+		sdev = g_sep_dev;
+	if (!sdev || !sdev->dma_vaddr)
+		return -EINVAL;
+
+	/* Invalidate data cache to see physical DMA writes from SEP */
+	p = (unsigned long)sdev->dma_vaddr;
+	end = p + sdev->dma_size;
+	while (p < end) {
+		asm volatile("dc civac, %0" : : "r" (p) : "memory");
+		p += 64;
+	}
+	asm volatile("dsb sy; isb" : : : "memory");
+
+	words = (u32 *)sdev->dma_vaddr;
+	len += scnprintf(buf + len, PAGE_SIZE - len, "=== DART Shared Memory Buffer (IOVA=0x%08x, Size=%zu KB) ===\n",
+			 (u32)sdev->dma_handle, sdev->dma_size / 1024);
+
+	/* Scan channels for activity */
+	for (ch = 0; ch < ARRAY_SIZE(chs); ch++) {
+		u32 start_word = chs[ch].offset / 4;
+		u32 num_words = chs[ch].size / 4;
+		u32 nonzero = 0;
+		u32 first_nz_idx = 0;
+
+		for (i = 0; i < num_words; i++) {
+			/* Skip SCOT test payload we initialized */
+			if (chs[ch].offset == 0x10000 && i < 16)
+				continue;
+			if (words[start_word + i] != 0) {
+				if (nonzero == 0)
+					first_nz_idx = i;
+				nonzero++;
+			}
+		}
+
+		len += scnprintf(buf + len, PAGE_SIZE - len,
+				 "Channel [%s]: offset=0x%05x size=0x%05x nonzero_dwords=%u\n",
+				 chs[ch].name, chs[ch].offset, chs[ch].size, nonzero);
+
+		if (nonzero > 0 && len < PAGE_SIZE - 256) {
+			u32 dump_idx = start_word + first_nz_idx;
+			len += scnprintf(buf + len, PAGE_SIZE - len,
+					 "  First non-zero @ +0x%05x: %08x %08x %08x %08x\n",
+					 (dump_idx * 4), words[dump_idx], words[dump_idx+1],
+					 words[dump_idx+2], words[dump_idx+3]);
+		}
+	}
+
+	return len;
+}
+static ssize_t status_show(struct device *dev, struct device_attribute *attr, char *buf)
+{
+	struct apple_sep_device *sdev = dev_get_drvdata(dev);
+	u32 tx_depth = 0, rx_depth = 0;
+	u32 tx_110 = 0, rx_114 = 0;
+	u8 tx_wptr = 0, tx_rptr = 0, rx_wptr = 0, rx_rptr = 0;
+
+	if (!sdev)
+		sdev = g_sep_dev;
+	if (!sdev)
+		return -EINVAL;
+
+	if (sdev->mbox && sdev->mbox->regs) {
+		tx_110 = readl(sdev->mbox->regs + 0x110);
+		rx_114 = readl(sdev->mbox->regs + 0x114);
+		sep_decode_fifo(tx_110, &tx_wptr, &tx_rptr, &tx_depth, NULL, NULL);
+		sep_decode_fifo(rx_114, &rx_wptr, &rx_rptr, &rx_depth, NULL, NULL);
+	}
+
+	return scnprintf(buf, PAGE_SIZE,
+			 "%s\n"
+			 "Diagnostic Code: SEP-B%d-S%d-T%d-O%d-E%02d\n"
+			 "Mailbox FIFO: TX_110=0x%08x (WPTR=%u RPTR=%u depth=%u) | RX_114=0x%08x (WPTR=%u RPTR=%u depth=%u)\n"
+			 "DART Buffer: IOVA=%pad, Size=%zu KB\n",
+			 sdev->status_str,
+			 sdev->boot_stage, sdev->shm_state, sdev->tb_state, sdev->os_state,
+			 (sdev->last_error < 0) ? -sdev->last_error : sdev->last_error,
+			 tx_110, tx_wptr, tx_rptr, tx_depth,
+			 rx_114, rx_wptr, rx_rptr, rx_depth,
+			 &sdev->dma_handle, sdev->dma_size / 1024);
+}
+static DEVICE_ATTR_RO(status);
+
+static ssize_t mailbox_show(struct device *dev, struct device_attribute *attr, char *buf)
+{
+	struct apple_sep_device *sdev = dev_get_drvdata(dev);
+	int len = 0;
+	int i;
+	u32 tx_110 = 0, rx_114 = 0;
+	u8 tx_w = 0, tx_r = 0, rx_w = 0, rx_r = 0;
+	u32 tx_d = 0, rx_d = 0;
+	bool tx_e = false, tx_f = false, rx_e = false, rx_f = false;
+
+	if (!sdev)
+		sdev = g_sep_dev;
+	if (!sdev || !sdev->mbox || !sdev->mbox->regs)
+		return -EINVAL;
+
+	tx_110 = readl(sdev->mbox->regs + 0x110);
+	rx_114 = readl(sdev->mbox->regs + 0x114);
+	sep_decode_fifo(tx_110, &tx_w, &tx_r, &tx_d, &tx_e, &tx_f);
+	sep_decode_fifo(rx_114, &rx_w, &rx_r, &rx_d, &rx_e, &rx_f);
+
+	len += scnprintf(buf + len, PAGE_SIZE - len, "=== ASC Mailbox Hardware Registers ===\n");
+	len += scnprintf(buf + len, PAGE_SIZE - len, "TX FIFO (0x110): 0x%08x [WPTR=%u, RPTR=%u, Depth=%u, Empty=%d, Full=%d]\n",
+			 tx_110, tx_w, tx_r, tx_d, tx_e, tx_f);
+	len += scnprintf(buf + len, PAGE_SIZE - len, "RX FIFO (0x114): 0x%08x [WPTR=%u, RPTR=%u, Depth=%u, Empty=%d, Full=%d]\n",
+			 rx_114, rx_w, rx_r, rx_d, rx_e, rx_f);
+	len += scnprintf(buf + len, PAGE_SIZE - len, "IRQ Status (0x81c): 0x%08x | IRQ Enable (0x83c): 0x%08x\n",
+			 readl(sdev->mbox->regs + 0x81c), readl(sdev->mbox->regs + 0x83c));
+	len += scnprintf(buf + len, PAGE_SIZE - len, "--- Boot Reply Ring Buffer (+0x150) ---\n");
+	for (i = 0; i < 16; i++) {
+		len += scnprintf(buf + len, PAGE_SIZE - len, "  [%02d]: 0x%08x 0x%08x 0x%08x 0x%08x\n",
+				 i,
+				 readl(sdev->mbox->regs + 0x150 + i * 16 + 0),
+				 readl(sdev->mbox->regs + 0x150 + i * 16 + 4),
+				 readl(sdev->mbox->regs + 0x150 + i * 16 + 8),
+				 readl(sdev->mbox->regs + 0x150 + i * 16 + 12));
+	}
+	return len;
+}
+static DEVICE_ATTR_RO(mailbox);
+static DEVICE_ATTR_RO(shmbuf_dump);
+
+static struct attribute *apple_sep_attrs[] = {
+	&dev_attr_status.attr,
+	&dev_attr_mailbox.attr,
+	&dev_attr_shmbuf_dump.attr,
+	NULL,
+};
+ATTRIBUTE_GROUPS(apple_sep);
+
+static int apple_sep_probe(struct platform_device *pdev)
+{
+	struct apple_sep_device *sdev;
+	struct device_node *mbox_np;
+	struct platform_device *mbox_pdev = NULL;
+	int ret;
+
+	sdev = devm_kzalloc(&pdev->dev, sizeof(*sdev), GFP_KERNEL);
+	if (!sdev)
+		return -ENOMEM;
+
+	sdev->dev = &pdev->dev;
+	platform_set_drvdata(pdev, sdev);
+	mutex_init(&sdev->lock);
+
+	/* Bind device tree node /soc/sep@396400000 */
+	if (!pdev->dev.of_node)
+		pdev->dev.of_node = of_find_node_by_path("/soc/sep@396400000");
+
+	dev_pm_domain_attach(&pdev->dev, true);
+	pm_runtime_enable(&pdev->dev);
+	ret = pm_runtime_resume_and_get(&pdev->dev);
+	if (ret < 0) {
+		dev_err(&pdev->dev, "Failed to power on SEP PMGR domain!\n");
+		pm_runtime_disable(&pdev->dev);
+		return ret;
+	}
+	dev_info(&pdev->dev, "SEP PMGR power domain active\n");
+
+	/* Connect Mailbox */
+	mbox_np = of_find_node_by_path("/soc/mbox@396408000");
+	if (mbox_np) {
+		mbox_pdev = of_find_device_by_node(mbox_np);
+		of_node_put(mbox_np);
+	}
+	if (mbox_pdev) {
+		sdev->mbox = platform_get_drvdata(mbox_pdev);
+		device_link_add(&pdev->dev, &mbox_pdev->dev, DL_FLAG_PM_RUNTIME);
+	}
+	if (!sdev->mbox) {
+		dev_err(&pdev->dev, "Failed to obtain apple_mbox\n");
+		return -ENODEV;
+	}
+
+	sdev->mbox->rx = sep_mbox_rx_callback;
+	sdev->mbox->cookie = sdev;
+	ret = apple_mbox_start(sdev->mbox);
+	if (ret) {
+		dev_err(&pdev->dev, "Failed to start mailbox\n");
+		return ret;
+	}
+
+	/* Allocate DART DMA Buffer (512KB for 10 channels + trace buffer) */
+	sdev->dma_size = SZ_512K;
+	sdev->dma_vaddr = dma_alloc_coherent(&pdev->dev, sdev->dma_size,
+					     &sdev->dma_handle, GFP_KERNEL);
+	if (!sdev->dma_vaddr) {
+		dev_err(&pdev->dev, "Failed to allocate DART DMA coherent memory\n");
+		apple_mbox_stop(sdev->mbox);
+		return -ENOMEM;
+	}
+
+	{
+		struct iommu_domain *domain = iommu_get_domain_for_dev(&pdev->dev);
+		phys_addr_t phys_mapped = domain ? iommu_iova_to_phys(domain, sdev->dma_handle) : 0;
+		phys_addr_t phys_direct = virt_to_phys(sdev->dma_vaddr);
+		void __iomem *dart_base = ioremap(0x394ac0000ULL, 0x1000);
+
+		dev_info(&pdev->dev, "Allocated DART DMA Buffer: IOVA=%pad (phys_mapped=0x%llx, phys_direct=0x%llx, domain=%px)\n",
+			 &sdev->dma_handle, (u64)phys_mapped, (u64)phys_direct, domain);
+
+		if (dart_base) {
+			u32 r0 = readl(dart_base + 0x00);
+			u32 r4 = readl(dart_base + 0x04);
+			u32 r30 = readl(dart_base + 0x30);
+			u32 r34 = readl(dart_base + 0x34);
+			u32 r80 = readl(dart_base + 0x80);
+			u32 r1000 = readl(dart_base + 0x1000);
+			u32 r1400 = readl(dart_base + 0x1400);
+			dev_info(&pdev->dev, "DART @ 0x394ac0000: params1=0x%08x params2=0x%08x config=0x%08x status=0x%08x tlb=0x%08x sid0_cfg(0x1000)=0x%08x sid0_ttbr(0x1400)=0x%08x\n",
+				 r0, r4, r30, r34, r80, r1000, r1400);
+			iounmap(dart_base);
+		}
+	}
+
+	g_sep_dev = sdev;
+
+	/* Run initialization asynchronously */
+	INIT_WORK(&sdev->init_work, sep_init_work_handler);
+	schedule_work(&sdev->init_work);
+
+	dev_info(&pdev->dev, "Apple SEP Core bus driver initialized\n");
+	return 0;
+}
+
+static void apple_sep_remove(struct platform_device *pdev)
+{
+	struct apple_sep_device *sdev = platform_get_drvdata(pdev);
+
+	cancel_work_sync(&sdev->init_work);
+	if (sdev->dma_vaddr)
+		dma_free_coherent(&pdev->dev, sdev->dma_size, sdev->dma_vaddr, sdev->dma_handle);
+	if (sdev->mbox)
+		apple_mbox_stop(sdev->mbox);
+
+	pm_runtime_put_sync(&pdev->dev);
+	pm_runtime_disable(&pdev->dev);
+	g_sep_dev = NULL;
+}
+
+static const struct of_device_id apple_sep_of_match[] = {
+	{ .compatible = "apple,sep" },
+	{ }
+};
+MODULE_DEVICE_TABLE(of, apple_sep_of_match);
+
+static struct platform_driver apple_sep_driver = {
+	.probe = apple_sep_probe,
+	.remove = apple_sep_remove,
+	.driver = {
+		.name = "apple-sep",
+		.of_match_table = apple_sep_of_match,
+		.groups = apple_sep_groups,
+		.dev_groups = apple_sep_groups,
+	},
+};
+module_platform_driver(apple_sep_driver);
+
+MODULE_AUTHOR("Antigravity Authors");
+MODULE_DESCRIPTION("Apple Silicon Secure Enclave Processor (SEP) Core Bus Driver");
+MODULE_LICENSE("GPL v2");
